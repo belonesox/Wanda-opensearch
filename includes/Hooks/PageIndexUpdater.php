@@ -26,8 +26,13 @@ class PageIndexUpdater {
 	/** @var int */
 	private static $timeout;
 
+	/** @var string */
+	private static $searchBackend = 'unknown'; // opensearch | elasticsearch | unknown
+
 	/**
-	 * Initializes Elasticsearch settings from MediaWiki config.
+	 * Initializes Elasticsearch/OpenSearch settings from MediaWiki config.
+	 *
+	 * @return void
 	 */
 	public static function initialize() {
 		$config = MediaWikiServices::getInstance()->getMainConfig();
@@ -40,31 +45,97 @@ class PageIndexUpdater {
 		self::$llmApiEndpoint = $config->get( 'WandaLLMApiEndpoint' ) ?? 'http://ollama:11434/api/';
 		self::$timeout = $config->get( 'WandaLLMTimeout' ) ?? 30;
 
+		self::$searchBackend = self::detectSearchBackend();
+		wfDebugLog( 'Wanda', "Detected search backend: " . self::$searchBackend );
+
 		self::$indexName = self::detectOrCreateElasticsearchIndex();
 
 		if ( !self::$indexName ) {
-			wfDebugLog( 'Wanda', "No valid Elasticsearch index found. Skipping indexing." );
+			wfDebugLog( 'Wanda', "No valid search index found. Skipping indexing." );
 		}
 	}
 
 	/**
-	 * Detects or creates an Elasticsearch index dynamically.
+	 * Detect search backend type.
+	 *
+	 * @return string opensearch|elasticsearch|unknown
+	 */
+	private static function detectSearchBackend() {
+		$ch = curl_init( self::$esHost );
+		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+		curl_setopt( $ch, CURLOPT_TIMEOUT, 5 );
+
+		$response = curl_exec( $ch );
+		$httpCode = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+		$curlError = curl_error( $ch );
+		curl_close( $ch );
+
+		if ( $curlError || $httpCode !== 200 || !$response ) {
+			wfDebugLog(
+				'Wanda',
+				"Failed to detect search backend. HTTP: $httpCode, cURL: $curlError, response: " .
+				substr( (string)$response, 0, 500 )
+			);
+			return 'unknown';
+		}
+
+		$data = json_decode( $response, true );
+		if ( !is_array( $data ) ) {
+			wfDebugLog( 'Wanda', "Failed to decode backend detection response as JSON" );
+			return 'unknown';
+		}
+
+		$tagline = strtolower( $data['tagline'] ?? '' );
+		$distribution = strtolower( $data['version']['distribution'] ?? '' );
+
+		if (
+			strpos( $tagline, 'opensearch' ) !== false ||
+			strpos( $distribution, 'opensearch' ) !== false
+		) {
+			return 'opensearch';
+		}
+
+		if ( isset( $data['version']['number'] ) ) {
+			return 'elasticsearch';
+		}
+
+		return 'unknown';
+	}
+
+	/**
+	 * Detects or creates a search index dynamically.
+	 *
+	 * @return string|null
 	 */
 	private static function detectOrCreateElasticsearchIndex() {
 		$ch = curl_init( self::$esHost . "/_cat/indices?v&format=json" );
 		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+		curl_setopt( $ch, CURLOPT_TIMEOUT, 10 );
+
 		$response = curl_exec( $ch );
+		$httpCode = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+		$curlError = curl_error( $ch );
 		curl_close( $ch );
+
+		if ( $curlError ) {
+			wfDebugLog( 'Wanda', "Failed to retrieve indices: cURL error: " . $curlError );
+			return self::createElasticsearchIndex();
+		}
+
+		if ( $httpCode !== 200 ) {
+			wfDebugLog( 'Wanda', "Failed to retrieve indices. HTTP code: " . $httpCode . ", response: " . $response );
+			return self::createElasticsearchIndex();
+		}
 
 		$indices = json_decode( $response, true );
 		if ( !$indices || !is_array( $indices ) ) {
-			wfDebugLog( 'Wanda', "Failed to retrieve Elasticsearch indices." );
+			wfDebugLog( 'Wanda', "Failed to parse indices list JSON. Response: " . substr( (string)$response, 0, 500 ) );
 			return self::createElasticsearchIndex();
 		}
 
 		// Filter indices related to Wanda content
 		$validIndices = array_filter( $indices, static function ( $index ) {
-			return strpos( $index['index'], 'mediawiki_content_' ) === 0;
+			return isset( $index['index'] ) && strpos( $index['index'], 'mediawiki_content_' ) === 0;
 		} );
 
 		// Sort by index creation order and return the most recent one
@@ -75,31 +146,60 @@ class PageIndexUpdater {
 		$selectedIndex = $validIndices[0]['index'] ?? null;
 
 		if ( !$selectedIndex ) {
-			wfDebugLog( 'Wanda', "No valid Elasticsearch index found. Creating a new one." );
+			wfDebugLog( 'Wanda', "No valid mediawiki_content_* index found. Creating a new one." );
 			return self::createElasticsearchIndex();
 		}
 
-		self::verifyIndexMapping( $selectedIndex );
-		return $selectedIndex ?: null;
+		if ( !self::verifyIndexMapping( $selectedIndex ) ) {
+			wfDebugLog( 'Wanda', "Existing index '$selectedIndex' has invalid mapping. Creating a new one." );
+			return self::createElasticsearchIndex();
+		}
+
+		wfDebugLog( 'Wanda', "Using existing compatible index: " . $selectedIndex );
+		return $selectedIndex;
 	}
 
 	/**
-	 * Creates a new Elasticsearch index if none exists.
+	 * Build index mapping depending on backend.
+	 *
+	 * @param int $dimensions
+	 * @return array
 	 */
-	private static function createElasticsearchIndex() {
-		$newIndex = "mediawiki_content_" . time();
+	private static function buildIndexMapping( $dimensions ) {
+		$baseProperties = [
+			"title" => [ "type" => "text" ],
+			"content" => [ "type" => "text" ],
+			"content_chunks" => [ "type" => "text" ]
+		];
 
-		wfDebugLog( 'Wanda', "Creating index with provider: " . self::$llmProvider );
+		if ( self::$searchBackend === 'opensearch' ) {
+			return [
+				"settings" => [
+					"index" => [
+						"knn" => true
+					]
+				],
+				"mappings" => [
+					"properties" => $baseProperties + [
+						"content_vectors" => [
+							"type" => "nested",
+							"properties" => [
+								"vector" => [
+									"type" => "knn_vector",
+									"dimension" => $dimensions
+								],
+								"chunk_index" => [ "type" => "integer" ]
+							]
+						]
+					]
+				]
+			];
+		}
 
-		$dimensions = EmbeddingGenerator::getDimensions( self::$llmProvider );
-		wfDebugLog( 'Wanda', "Using embedding dimensions: $dimensions for provider: " . self::$llmProvider );
-
-		$mapping = [
+		// Elasticsearch-compatible mapping
+		return [
 			"mappings" => [
-				"properties" => [
-					"title" => [ "type" => "text" ],
-					"content" => [ "type" => "text" ],
-					"content_chunks" => [ "type" => "text" ],
+				"properties" => $baseProperties + [
 					"content_vectors" => [
 						"type" => "nested",
 						"properties" => [
@@ -115,40 +215,146 @@ class PageIndexUpdater {
 				]
 			]
 		];
+	}
+
+	/**
+	 * Creates a new search index if none exists.
+	 *
+	 * @return string|null
+	 */
+	private static function createElasticsearchIndex() {
+		$newIndex = "mediawiki_content_" . time();
+
+		wfDebugLog( 'Wanda', "Creating index with provider: " . self::$llmProvider );
+		wfDebugLog( 'Wanda', "Creating index for backend: " . self::$searchBackend );
+
+		$dimensions = EmbeddingGenerator::getDimensions( self::$llmProvider );
+		wfDebugLog( 'Wanda', "Using embedding dimensions: $dimensions for provider: " . self::$llmProvider );
+
+		$mapping = self::buildIndexMapping( $dimensions );
 
 		$ch = curl_init( self::$esHost . "/$newIndex" );
 		curl_setopt( $ch, CURLOPT_CUSTOMREQUEST, "PUT" );
 		curl_setopt( $ch, CURLOPT_POSTFIELDS, json_encode( $mapping ) );
 		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+		curl_setopt( $ch, CURLOPT_TIMEOUT, 15 );
 		curl_setopt( $ch, CURLOPT_HTTPHEADER, [ "Content-Type: application/json" ] );
 
 		$response = curl_exec( $ch );
+		$httpCode = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+		$curlError = curl_error( $ch );
 		curl_close( $ch );
+
+		if ( $curlError ) {
+			wfDebugLog( 'Wanda', "Failed to create index '$newIndex': cURL error: $curlError" );
+			return null;
+		}
+
+		if ( $httpCode < 200 || $httpCode >= 300 ) {
+			wfDebugLog(
+				'Wanda',
+				"Failed to create index '$newIndex': HTTP $httpCode, response: $response"
+			);
+			return null;
+		}
+
+		$decoded = json_decode( $response, true );
+		if ( !is_array( $decoded ) || empty( $decoded['acknowledged'] ) ) {
+			wfDebugLog(
+				'Wanda',
+				"Index creation for '$newIndex' was not acknowledged. Response: $response"
+			);
+			return null;
+		}
 
 		wfDebugLog(
 			'Wanda',
-			"Created new Elasticsearch index: $newIndex with embedding dimensions: $dimensions. Response: $response"
+			"Created new index: $newIndex with embedding dimensions: $dimensions. Response: $response"
 		);
+
+		if ( !self::verifyIndexMapping( $newIndex ) ) {
+			wfDebugLog( 'Wanda', "Index '$newIndex' has invalid mapping after creation. Refusing to use it." );
+			return null;
+		}
+
 		return $newIndex;
 	}
 
 	/**
-	 * Verifies and updates the index mapping if needed.
+	 * Verifies the index mapping is compatible with the current backend.
+	 *
+	 * @param string $indexName
+	 * @return bool
 	 */
 	private static function verifyIndexMapping( $indexName ) {
 		$ch = curl_init( self::$esHost . "/$indexName/_mapping" );
 		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+		curl_setopt( $ch, CURLOPT_TIMEOUT, 5 );
+
 		$response = curl_exec( $ch );
+		$httpCode = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+		$curlError = curl_error( $ch );
 		curl_close( $ch );
 
+		if ( $curlError || $httpCode !== 200 || !$response ) {
+			wfDebugLog(
+				'Wanda',
+				"Failed to verify mapping for '$indexName'. HTTP: $httpCode, cURL: $curlError, response: " .
+				substr( (string)$response, 0, 500 )
+			);
+			return false;
+		}
+
 		$mapping = json_decode( $response, true );
+		if ( !is_array( $mapping ) ) {
+			wfDebugLog( 'Wanda', "Invalid mapping JSON for '$indexName'" );
+			return false;
+		}
+
+		$props = $mapping[$indexName]['mappings']['properties'] ?? null;
+		if ( !is_array( $props ) ) {
+			wfDebugLog( 'Wanda', "Missing mappings.properties for '$indexName'" );
+			return false;
+		}
+
+		$contentVectors = $props['content_vectors'] ?? null;
+		if ( !is_array( $contentVectors ) ) {
+			wfDebugLog( 'Wanda', "Missing content_vectors mapping in '$indexName'" );
+			return false;
+		}
+
+		if ( ( $contentVectors['type'] ?? '' ) !== 'nested' ) {
+			wfDebugLog( 'Wanda', "content_vectors is not nested in '$indexName'" );
+			return false;
+		}
+
+		$vectorType = $contentVectors['properties']['vector']['type'] ?? '';
+
+		if ( self::$searchBackend === 'opensearch' ) {
+			if ( $vectorType !== 'knn_vector' ) {
+				wfDebugLog( 'Wanda', "OpenSearch index '$indexName' has wrong vector type: $vectorType" );
+				return false;
+			}
+		} else {
+			if ( $vectorType !== 'dense_vector' ) {
+				wfDebugLog( 'Wanda', "Elasticsearch index '$indexName' has wrong vector type: $vectorType" );
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	/**
-	 * Updates or adds a wiki page's content to Elasticsearch.
+	 * Updates or adds a wiki page's content to the search index.
+	 *
+	 * @param Title $title
+	 * @param WikiPage $wikiPage
+	 * @return void
 	 */
 	public static function updateIndex( Title $title, WikiPage $wikiPage ) {
 		self::initialize();
+
 		if ( !self::$indexName ) {
 			wfDebugLog( 'Wanda', "Skipping indexing due to missing index." );
 			return;
@@ -210,16 +416,38 @@ class PageIndexUpdater {
 		curl_setopt( $ch, CURLOPT_CUSTOMREQUEST, "POST" );
 		curl_setopt( $ch, CURLOPT_POSTFIELDS, json_encode( $document ) );
 		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+		curl_setopt( $ch, CURLOPT_TIMEOUT, 15 );
 		curl_setopt( $ch, CURLOPT_HTTPHEADER, [ "Content-Type: application/json" ] );
 
 		$response = curl_exec( $ch );
+		$httpCode = curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+		$curlError = curl_error( $ch );
 		curl_close( $ch );
+
+		if ( $curlError ) {
+			wfDebugLog(
+				'Wanda',
+				"Failed to index page '" . $title->getPrefixedText() . "': cURL error: " . $curlError
+			);
+			return;
+		}
+
+		if ( $httpCode < 200 || $httpCode >= 300 ) {
+			wfDebugLog(
+				'Wanda',
+				"Failed to index page '" . $title->getPrefixedText() . "': HTTP $httpCode, response: " . $response
+			);
+			return;
+		}
 
 		wfDebugLog( 'Wanda', "Indexed page: " . $title->getPrefixedText() . " Response: " . $response );
 	}
 
 	/**
 	 * Extracts text from an attached PDF using pdftotext.
+	 *
+	 * @param Title $title
+	 * @return string
 	 */
 	private static function extractTextFromPDF( Title $title ) {
 		$fileRepo = MediaWikiServices::getInstance()->getRepoGroup()->getLocalRepo();
